@@ -14,17 +14,13 @@ const (
 	focusToc            // Right chapter pane
 )
 
-// section is a Markdown heading chapter.
-type section struct {
-	line  int
-	title string
-	level int
-}
-
-// renderLine is a wrapped display line; src points back to the source line for highlighting.
+// renderLine is a wrapped display line; src points back to the source line for
+// highlighting, and start is the rune offset of this segment within that line
+// (used to position Markdown link spans).
 type renderLine struct {
-	src  int
-	text string
+	src   int
+	start int
+	text  string
 }
 
 type model struct {
@@ -39,10 +35,17 @@ type model struct {
 	render   []renderLine // wrapped display lines
 	headings map[int]int  // source line -> section index
 	sections []section
-	sel      int // currently selected section
-	tocOff   int // chapter pane scroll offset
-	offset   int // reader scroll offset (rendered lines)
-	focus    int // active pane (toggled with Tab)
+
+	links       []link        // Markdown links in document order
+	linksByLine map[int][]int // source line -> indices into links
+	lineStarts  map[int]int   // source line -> first display line index
+	focusLink   int           // focused link index (-1 = none)
+	note        string        // transient status message shown in the footer
+
+	sel    int // currently selected section
+	tocOff int // chapter pane scroll offset
+	offset int // reader scroll offset (rendered lines)
+	focus  int // active pane (toggled with Tab)
 }
 
 // ---------- Styles (dark terminal) ----------
@@ -58,6 +61,13 @@ var (
 	h1Style = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
 	h2Style = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("86"))
 	h3Style = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("120"))
+
+	// Markdown link styling; the focused link stands out while the reader pane has focus.
+	linkStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Underline(true)
+	linkFocusStyle = lipgloss.NewStyle().Bold(true).
+			Foreground(lipgloss.Color("86")).
+			Background(lipgloss.Color("237")).
+			Underline(true)
 
 	tocSelFocusStyle = lipgloss.NewStyle().Bold(true).
 				Foreground(lipgloss.Color("39")).
@@ -90,7 +100,7 @@ func headingStyle(level int) lipgloss.Style {
 // ---------- Initialization ----------
 
 func newModel(addr string) model {
-	return model{addr: addr, loading: true, headings: map[int]int{}}
+	return model{addr: addr, loading: true, focusLink: -1, headings: map[int]int{}}
 }
 
 func (m model) Init() tea.Cmd {
@@ -110,15 +120,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case fetchedMsg:
 		m.loading = false
-		m.addr = msg.addr
 		if msg.err != nil {
-			m.err = msg.err
+			if m.body == "" {
+				m.err = msg.err
+			} else {
+				// Navigation fetch failed; keep the current document on screen.
+				m.note = "Open failed: " + msg.err.Error()
+			}
 		} else {
+			m.addr = msg.addr
 			m.body = msg.body
 			m.rebuild()
 		}
 
 	case tea.KeyMsg:
+		m.note = ""
 		switch msg.String() {
 		case "ctrl+c", "q", "esc":
 			return m, tea.Quit
@@ -128,6 +144,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.moveCursor(-1)
 		case "down", "j":
 			m.moveCursor(1)
+		case "left":
+			if m.focus == focusContent {
+				m.moveLinkFocus(-1)
+			}
+		case "right":
+			if m.focus == focusContent {
+				m.moveLinkFocus(1)
+			}
 		case "pgup", "b":
 			m.movePage(-1)
 		case "pgdown", " ", "f":
@@ -139,6 +163,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "enter":
 			if m.focus == focusToc {
 				m.jumpTo(m.sel)
+			} else if m.focusLink >= 0 && m.focusLink < len(m.links) {
+				target := resolveLink(m.addr, m.links[m.focusLink].url)
+				if target == "" {
+					m.note = "Cannot open: " + m.links[m.focusLink].url
+				} else {
+					m.loading = true
+					return m, func() tea.Msg { return fetch(target) }
+				}
+			} else {
+				m.note = "No link focused (press left/right first)"
 			}
 		}
 	}
@@ -207,16 +241,110 @@ func (m *model) jumpEdge(dir int) {
 	}
 }
 
+// ---------- Link navigation ----------
+
+// moveLinkFocus moves link focus by delta. When nothing is focused yet, it
+// starts from the visible page and keeps searching forward/backward through
+// the whole document, scrolling as needed.
+func (m *model) moveLinkFocus(delta int) {
+	if len(m.links) == 0 || len(m.render) == 0 {
+		return
+	}
+	if m.focusLink < 0 {
+		found := -1
+		if delta > 0 {
+			// First link at or after the top of the visible page.
+			top := m.render[min(m.offset, len(m.render)-1)]
+			for i, l := range m.links {
+				if l.line > top.src || (l.line == top.src && l.start >= top.start) {
+					found = i
+					break
+				}
+			}
+		} else {
+			// Last link at or before the bottom of the visible page.
+			bot := m.render[min(m.offset+m.bodyH()-1, len(m.render)-1)]
+			botEnd := bot.start + len([]rune(bot.text)) - 1
+			for i := len(m.links) - 1; i >= 0; i-- {
+				l := m.links[i]
+				if l.line < bot.src || (l.line == bot.src && l.start <= botEnd) {
+					found = i
+					break
+				}
+			}
+		}
+		if found < 0 {
+			m.note = "No more links"
+			return
+		}
+		m.focusLink = found
+	} else {
+		target := m.focusLink + delta
+		if target < 0 || target >= len(m.links) {
+			m.note = "No more links"
+			return
+		}
+		m.focusLink = target
+	}
+	m.ensureLinkVisible()
+}
+
+// ensureLinkVisible scrolls the reader so the focused link is on screen.
+func (m *model) ensureLinkVisible() {
+	if m.focusLink < 0 || m.focusLink >= len(m.links) || len(m.render) == 0 {
+		return
+	}
+	l := m.links[m.focusLink]
+	idx := m.renderIndexOf(l.line, l.start)
+	if idx < 0 {
+		return
+	}
+	if idx < m.offset {
+		m.offset = idx
+	}
+	if idx >= m.offset+m.bodyH() {
+		m.offset = idx - m.bodyH() + 1
+	}
+	m.clampOffset()
+	m.syncSelToTop()
+}
+
+// renderIndexOf finds the first display line that covers the given rune offset
+// on a source line.
+func (m model) renderIndexOf(line, start int) int {
+	lo, ok := m.lineStarts[line]
+	if !ok {
+		return -1
+	}
+	last := -1
+	for i := lo; i < len(m.render) && m.render[i].src == line; i++ {
+		rl := m.render[i]
+		last = i
+		if start < rl.start+len([]rune(rl.text)) {
+			return i
+		}
+	}
+	return last
+}
+
 // ---------- Data building ----------
 
 // rebuild recomputes all derived data after content or window size changes.
 func (m *model) rebuild() {
 	m.lines = strings.Split(strings.ReplaceAll(m.body, "\r\n", "\n"), "\n")
+	for i := range m.lines {
+		m.lines[i] = strings.ReplaceAll(m.lines[i], "\t", "    ")
+	}
 	m.sections = parseHeadings(m.lines)
+	m.links = parseLinks(m.lines)
 
 	m.headings = map[int]int{}
 	for i, s := range m.sections {
 		m.headings[s.line] = i
+	}
+	m.linksByLine = map[int][]int{}
+	for i, l := range m.links {
+		m.linksByLine[l.line] = append(m.linksByLine[l.line], i)
 	}
 
 	// Use the first H1 as the title, otherwise fall back to the address.
@@ -227,60 +355,48 @@ func (m *model) rebuild() {
 	}
 
 	m.render = wrapLines(m.lines, m.contentW())
+	m.lineStarts = map[int]int{}
+	for i, rl := range m.render {
+		if _, ok := m.lineStarts[rl.src]; !ok {
+			m.lineStarts[rl.src] = i
+		}
+	}
+
 	m.offset = 0
 	m.sel = 0
 	m.tocOff = 0
+	m.focusLink = -1
+	m.note = ""
 	m.clampOffset()
 }
 
-// parseHeadings detects ATX-style Markdown headings (# ... ######).
-func parseHeadings(lines []string) []section {
-	var out []section
-	for i, l := range lines {
-		t := strings.TrimSpace(l)
-		if !strings.HasPrefix(t, "#") {
-			continue
-		}
-		level := 0
-		for level < len(t) && t[level] == '#' {
-			level++
-		}
-		if level > 6 || (len(t) > level && t[level] != ' ') {
-			continue
-		}
-		title := strings.TrimSpace(t[level:])
-		if title == "" {
-			continue
-		}
-		out = append(out, section{line: i, title: title, level: level})
-	}
-	return out
-}
-
-// wrapLines wraps text to the given display width, tracking the source line of each rendered line.
+// wrapLines wraps text to the given display width, tracking the source line
+// and rune offset of each rendered segment.
 func wrapLines(lines []string, width int) []renderLine {
 	if width < 20 {
 		width = 20
 	}
 	var out []renderLine
 	for i, l := range lines {
-		l = strings.ReplaceAll(l, "\t", "    ")
-		cur, curW := "", 0
+		cur, curW, start := "", 0, 0
 		if runewidth.StringWidth(l) <= width {
-			out = append(out, renderLine{src: i, text: l})
+			out = append(out, renderLine{src: i, start: 0, text: l})
 			continue
 		}
+		runeIdx := 0
 		for _, r := range l {
 			rw := runewidth.RuneWidth(r)
 			if curW+rw > width {
-				out = append(out, renderLine{src: i, text: cur})
+				out = append(out, renderLine{src: i, start: start, text: cur})
 				cur, curW = string(r), rw
+				start = runeIdx
 			} else {
 				cur += string(r)
 				curW += rw
 			}
+			runeIdx++
 		}
-		out = append(out, renderLine{src: i, text: cur})
+		out = append(out, renderLine{src: i, start: start, text: cur})
 	}
 	return out
 }
@@ -502,10 +618,51 @@ func (m model) contentView(h int) string {
 				st = hlSoft.Copy().Inherit(st)
 			}
 		}
-		b.WriteString(st.Render(rl.text))
+		b.WriteString(m.renderSegments(rl, st))
 		b.WriteString("\n")
 	}
 	return m.paneView(b.String(), m.contentBoxW(), h, m.focus == focusContent)
+}
+
+// renderSegments renders one display line, styling Markdown link spans on top
+// of the base style. The focused link gets the strongest styling.
+func (m model) renderSegments(rl renderLine, base lipgloss.Style) string {
+	runes := []rune(rl.text)
+	idxs := m.linksByLine[rl.src]
+	if len(idxs) == 0 {
+		return base.Render(rl.text)
+	}
+	var out strings.Builder
+	pos := 0
+	for _, i := range idxs {
+		l := m.links[i]
+		cs, ce := l.start-rl.start, l.end-rl.start
+		if cs < 0 {
+			cs = 0
+		}
+		if ce > len(runes) {
+			ce = len(runes)
+		}
+		if cs < pos {
+			cs = pos
+		}
+		if ce <= cs {
+			continue
+		}
+		if cs > pos {
+			out.WriteString(base.Render(string(runes[pos:cs])))
+		}
+		st := linkStyle.Copy().Inherit(base)
+		if m.focus == focusContent && m.focusLink == i {
+			st = linkFocusStyle.Copy().Inherit(base)
+		}
+		out.WriteString(st.Render(string(runes[cs:ce])))
+		pos = ce
+	}
+	if pos < len(runes) {
+		out.WriteString(base.Render(string(runes[pos:])))
+	}
+	return out.String()
 }
 
 func (m model) tocView(h int) string {
@@ -546,9 +703,16 @@ func (m model) tocView(h int) string {
 }
 
 func (m model) footerView() string {
-	keys := "↑/↓ Scroll · PgUp/PgDn Page · Tab Switch pane · g/G Top/Bottom · q Quit"
+	if m.note != "" {
+		return dimStyle.Render(m.note)
+	}
+	if m.focus == focusContent && m.focusLink >= 0 && m.focusLink < len(m.links) {
+		u := truncate(m.links[m.focusLink].url, m.w-24)
+		return dimStyle.Render("Enter Open: " + u + " · ←/→ Link · Tab Pane · q Quit")
+	}
+	keys := "←/→ Link · Enter Open · ↑/↓ Scroll · PgUp/PgDn Page · Tab Pane · q Quit"
 	if m.focus == focusToc {
-		keys = "↑/↓ Select chapter · PgUp/PgDn Page · Enter Go to chapter · Tab Switch pane · q Quit"
+		keys = "↑/↓ Select chapter · PgUp/PgDn Page · Enter Jump · Tab Pane · q Quit"
 	}
 	return dimStyle.Render(keys)
 }
