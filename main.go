@@ -6,36 +6,56 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
-func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: slog.LevelDebug, // Level 为 Debug
-	}))
-	slog.SetDefault(logger)
+// fetchedMsg is delivered to the TUI when a fetch finishes.
+type fetchedMsg struct {
+	addr string
+	body string
+	err  error
+}
 
-	// Define and input
-	var txtAddr string
-	fmt.Scanf("%s", txtAddr)
-	if txtAddr == "" {
-		slog.Warn("Have not input content")
-		txtAddr = "https://notes.linserin.work/llms.txt"
+// fetch retrieves llms.txt in the background, and also accepts local file paths for testing.
+func fetch(addr string) tea.Msg {
+	slog.Debug("fetching", "addr", addr)
+
+	var body []byte
+	if data, err := os.ReadFile(addr); err == nil {
+		return fetchedMsg{addr: addr, body: string(data)}
 	}
-	slog.Debug("Fetching llms.txt", "address", txtAddr)
-	resp, err := http.Get(txtAddr)
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Get(addr)
 	if err != nil {
-		slog.Error("An error occurred when trying to fetch llms.txt", "err", err)
-		return
-	}
-	if resp.StatusCode != http.StatusOK {
-		slog.Error("An error occurred when trying to fetch llms.txt", "err", "resp.StatusCode != http.StatusOK")
-		return
+		return fetchedMsg{addr: addr, err: err}
 	}
 	defer resp.Body.Close()
-	content, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return fetchedMsg{addr: addr, err: fmt.Errorf("HTTP %s", resp.Status)}
+	}
+	body, err = io.ReadAll(resp.Body)
 	if err != nil {
-		slog.Error("An error occurred", "err", err)
-		return
+		return fetchedMsg{addr: addr, err: err}
+	}
+	return fetchedMsg{addr: addr, body: string(body)}
+}
+
+func main() {
+	// The TUI owns stdout, so logs go to stderr to keep the screen clean.
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	slog.SetDefault(logger)
+
+	addr := "https://notes.linserin.work/llms.txt"
+	if len(os.Args) > 1 {
+		addr = os.Args[1]
 	}
 
+	p := tea.NewProgram(newModel(addr), tea.WithAltScreen())
+	if _, err := p.Run(); err != nil {
+		slog.Error("program exit", "err", err)
+		os.Exit(1)
+	}
 }
